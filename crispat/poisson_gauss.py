@@ -22,7 +22,11 @@ from pyro.infer.autoguide import AutoDelta
 from pyro.optim import Adam
 from pyro.infer import SVI, TraceEnum_ELBO, config_enumerate
 from pyro.distributions.mixture import MaskedMixture
-from pyro.distributions.torch_distribution import TorchDistributionMixin 
+from pyro.distributions.torch_distribution import TorchDistributionMixin
+
+# Throwaway-branch instrumentation — see gauss.py for the same scheme.
+import obkit.logger as _obkit_logger
+from obkit import emit as _emit
     
     
 class cont_Poisson(dist.TorchDistribution):
@@ -274,13 +278,29 @@ def fit_PGMM(gRNA, adata_crispr, output_dir, seed, n_iter, make_plots=True):
 _WORKER_ADATA = None
 
 
-def _init_worker(adata):
+def _init_worker(adata, obkit_log_dir=None):
     global _WORKER_ADATA
     _WORKER_ADATA = adata
+    if obkit_log_dir is not None:
+        worker_log = os.path.join(
+            os.path.realpath(obkit_log_dir),
+            f"obkit-events.worker.{os.getpid()}.jsonl",
+        )
+        _obkit_logger._state["log_file"] = worker_log
+        _obkit_logger._state["warned_uninit"] = False
+        _emit("worker_init", "end", {"role": "poisson_gauss"})
 
 
 def _fit_one(gRNA, output_dir, seed, n_iter, make_plots):
-    return gRNA, fit_PGMM(gRNA, _WORKER_ADATA, output_dir, seed, n_iter, make_plots)
+    _emit("fit_one", "start", {"gRNA": gRNA})
+    out = (gRNA, fit_PGMM(gRNA, _WORKER_ADATA, output_dir, seed, n_iter, make_plots))
+    _emit("fit_one", "end", {"gRNA": gRNA})
+    return out
+
+
+def _obkit_log_dir():
+    path = _obkit_logger._state.get("log_file")
+    return os.path.dirname(path) if path else None
 
 
 def ga_poisson_gauss(input_file, output_dir, start_gRNA = 0, step = None, n_iter = 500, n_counts = None, UMI_threshold = 0, n_jobs = 1, make_plots = True):
@@ -312,7 +332,9 @@ def ga_poisson_gauss(input_file, output_dir, start_gRNA = 0, step = None, n_iter
 
     # Load gRNA counts data
     print('Load gRNA counts')
+    _emit("load_h5ad", "start")
     adata_crispr = sc.read_h5ad(input_file)
+    _emit("load_h5ad", "end")
     gRNA_list = adata_crispr.var_names.tolist()
     
     if step != None:
@@ -338,19 +360,28 @@ def ga_poisson_gauss(input_file, output_dir, start_gRNA = 0, step = None, n_iter
     # deterministic regardless of n_jobs.
     fits = {}
     if n_jobs == 1:
+        _emit("fit_loop", "start", {"n_jobs": 1})
         for gRNA in tqdm(gRNA_list):
             time.sleep(0.01)
+            _emit("fit_one", "start", {"gRNA": gRNA})
             fits[gRNA] = fit_PGMM(gRNA, adata_crispr, output_dir, 2024, n_iter, make_plots)
+            _emit("fit_one", "end", {"gRNA": gRNA})
+        _emit("fit_loop", "end")
     else:
+        _emit("pool_setup", "start", {"n_jobs": n_jobs})
         with ProcessPoolExecutor(max_workers=n_jobs,
                                  initializer=_init_worker,
-                                 initargs=(adata_crispr,)) as ex:
+                                 initargs=(adata_crispr, _obkit_log_dir())) as ex:
             futures = [ex.submit(_fit_one, gRNA, output_dir, 2024, n_iter, make_plots)
                        for gRNA in gRNA_list]
+            _emit("pool_setup", "end")
+            _emit("fit_loop", "start", {"n_jobs": n_jobs})
             for fut in tqdm(futures):
                 gRNA, payload = fut.result()
                 fits[gRNA] = payload
+            _emit("fit_loop", "end")
 
+    _emit("assemble", "start")
     for gRNA in gRNA_list:
         perturbed_cells, threshold, loss, map_estimates = fits[gRNA]
         if len(perturbed_cells) != 0:
@@ -365,8 +396,10 @@ def ga_poisson_gauss(input_file, output_dir, start_gRNA = 0, step = None, n_iter
     # Optional filtering to assigned cells that have at least 'UMI_threshold' counts
     if perturbations.shape[0] != 0:
         perturbations = perturbations[perturbations['UMI_counts'] >= UMI_threshold]
-    
+    _emit("assemble", "end")
+
     # Save data frames with the results
+    _emit("write_csv", "start")
     if step == None:
         perturbations.to_csv(output_dir + 'assignments.csv', index = False)
         thresholds.to_csv(output_dir + 'gRNA_thresholds.csv', index = False)
@@ -377,7 +410,8 @@ def ga_poisson_gauss(input_file, output_dir, start_gRNA = 0, step = None, n_iter
         thresholds.to_csv(output_dir + 'gRNA_thresholds_'+str(start_gRNA)+'-'+str(end_gRNA)+'.csv', index = False)
         losses.to_csv(output_dir + 'gRNA_losses_'+str(start_gRNA)+'-'+str(end_gRNA)+'.csv', index = False)
         estimates.to_csv(output_dir + 'gRNA_estimates_'+str(start_gRNA)+'-'+str(end_gRNA)+'.csv', index = False)
-    
+    _emit("write_csv", "end")
+
     print('Done: outputs are saved in ' + output_dir)
     
     

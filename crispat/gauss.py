@@ -22,6 +22,13 @@ from pyro.infer.autoguide import AutoDelta
 from pyro.optim import Adam
 from pyro.infer import SVI, TraceEnum_ELBO, config_enumerate
 
+# Throwaway-branch instrumentation. obkit is already a runtime dep of the
+# profiling harness; here we use it to drop fine-grained phase anchors inside
+# crispat itself (load_h5ad / pool / fit_loop / assemble / write_csv +
+# per-worker fit_one). Not for upstream.
+import obkit.logger as _obkit_logger
+from obkit import emit as _emit
+
 
 @config_enumerate
 def model(data):
@@ -278,17 +285,42 @@ def fit_em(gRNA, adata_crispr, nonzero):
 _WORKER_ADATA = None
 
 
-def _init_worker(adata):
+def _init_worker(adata, obkit_log_dir=None):
     global _WORKER_ADATA
     _WORKER_ADATA = adata
+    # Each worker writes to its own pid-suffixed JSONL so concurrent appends
+    # don't interleave and per-worker aggregation is trivial. Parent keeps
+    # the unsuffixed obkit-events.jsonl.
+    if obkit_log_dir is not None:
+        worker_log = os.path.join(
+            os.path.realpath(obkit_log_dir),
+            f"obkit-events.worker.{os.getpid()}.jsonl",
+        )
+        _obkit_logger._state["log_file"] = worker_log
+        _obkit_logger._state["warned_uninit"] = False
+        _emit("worker_init", "end", {"role": "gauss"})
 
 
 def _fit_one_vi(gRNA, output_dir, seed, n_iter, nonzero, make_plots):
-    return gRNA, fit_GMM(gRNA, _WORKER_ADATA, output_dir, seed, n_iter, nonzero, make_plots)
+    _emit("fit_one", "start", {"gRNA": gRNA})
+    out = (gRNA, fit_GMM(gRNA, _WORKER_ADATA, output_dir, seed, n_iter, nonzero, make_plots))
+    _emit("fit_one", "end", {"gRNA": gRNA})
+    return out
 
 
 def _fit_one_em(gRNA, nonzero):
-    return gRNA, fit_em(gRNA, _WORKER_ADATA, nonzero)
+    _emit("fit_one", "start", {"gRNA": gRNA})
+    out = (gRNA, fit_em(gRNA, _WORKER_ADATA, nonzero))
+    _emit("fit_one", "end", {"gRNA": gRNA})
+    return out
+
+
+def _obkit_log_dir():
+    """Return the directory the parent's obkit logger is writing into, or
+    None if init_logger() hasn't been called. Used to thread the log
+    destination through to worker processes."""
+    path = _obkit_logger._state.get("log_file")
+    return os.path.dirname(path) if path else None
 
 
 def ga_gauss(input_file, output_dir, start_gRNA = 0, step = None, batch_list = None, UMI_threshold = 0,
@@ -315,11 +347,15 @@ def ga_gauss(input_file, output_dir, start_gRNA = 0, step = None, batch_list = N
     print('Guide assignment using a Gaussian mixture model per batch')
     # Load gRNA counts data
     print('Load gRNA counts')
+    _emit("load_h5ad", "start")
     adata_crispr = sc.read_h5ad(input_file)
-    
+    _emit("load_h5ad", "end")
+
     if batch_list == None:
         batch_list = adata_crispr.obs['batch'].unique()
-    
+
+    _obkit_dir = _obkit_log_dir()
+
     for batch in batch_list:
         print('Fit Gaussian Mixture models for batch ' + str(batch))
         # If output_dir doesn't exist, the output folders are created
@@ -352,17 +388,24 @@ def ga_gauss(input_file, output_dir, start_gRNA = 0, step = None, batch_list = N
         # gRNA_list in order below for deterministic concat.
         fits = {}
         if n_jobs == 1:
+            _emit("fit_loop", "start", {"batch": str(batch), "n_jobs": 1})
             for gRNA in gRNA_list:
                 if inference == "vi":
+                    _emit("fit_one", "start", {"gRNA": gRNA})
                     fits[gRNA] = fit_GMM(gRNA, adata_crispr_batch,
                                          output_dir + 'batch' + str(batch) + '/',
                                          2024, n_iter, nonzero, make_plots)
+                    _emit("fit_one", "end", {"gRNA": gRNA})
                 elif inference == "em":
+                    _emit("fit_one", "start", {"gRNA": gRNA})
                     fits[gRNA] = fit_em(gRNA, adata_crispr_batch, nonzero)
+                    _emit("fit_one", "end", {"gRNA": gRNA})
+            _emit("fit_loop", "end")
         else:
+            _emit("pool_setup", "start", {"batch": str(batch), "n_jobs": n_jobs})
             with ProcessPoolExecutor(max_workers=n_jobs,
                                      initializer=_init_worker,
-                                     initargs=(adata_crispr_batch,)) as ex:
+                                     initargs=(adata_crispr_batch, _obkit_dir)) as ex:
                 if inference == "vi":
                     futures = [ex.submit(_fit_one_vi, gRNA,
                                          output_dir + 'batch' + str(batch) + '/',
@@ -371,10 +414,14 @@ def ga_gauss(input_file, output_dir, start_gRNA = 0, step = None, batch_list = N
                 elif inference == "em":
                     futures = [ex.submit(_fit_one_em, gRNA, nonzero)
                                for gRNA in gRNA_list]
+                _emit("pool_setup", "end")
+                _emit("fit_loop", "start", {"batch": str(batch), "n_jobs": n_jobs})
                 for fut in futures:
                     gRNA, payload = fut.result()
                     fits[gRNA] = payload
+                _emit("fit_loop", "end")
 
+        _emit("assemble", "start", {"batch": str(batch)})
         for gRNA in gRNA_list:
             if inference == "vi":
                 perturbed_cells, threshold, loss, map_estimates = fits[gRNA]
@@ -396,22 +443,27 @@ def ga_gauss(input_file, output_dir, start_gRNA = 0, step = None, batch_list = N
         # Optional filtering to assigned cells that have at least 'UMI_threshold' counts
         if perturbations.shape[0] != 0:
             perturbations = perturbations[perturbations['UMI_counts'] >= UMI_threshold]
-      
+        _emit("assemble", "end")
+
         # Save data frame with the perturbations assigned to each cell
+        _emit("write_csv", "start", {"batch": str(batch)})
         perturbations.to_csv(output_dir + 'batch' + str(batch) + '/assignments.csv', index = False)
         if inference == "vi":
             thresholds.to_csv(output_dir + 'batch' + str(batch) + '/gRNA_thresholds.csv', index = False)
             losses.to_csv(output_dir + 'batch' + str(batch) + '/gRNA_losses.csv', index = False)
             estimates.to_csv(output_dir + 'batch' + str(batch) + '/estimated_parameters.csv', index = False)
+        _emit("write_csv", "end")
 
     # Combine the outputs of all batches
     if step == None:
+        _emit("combine_batches", "start")
         pert = pd.DataFrame()
         for batch in batch_list:
             b = pd.read_csv(output_dir + 'batch' + str(batch) + '/assignments.csv')
             pert = pd.concat([pert, b])
 
         pert.to_csv(output_dir + 'assignments.csv', index = False)
+        _emit("combine_batches", "end")
     print('Done: outputs are saved in ' + output_dir)
        
     
