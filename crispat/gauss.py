@@ -27,7 +27,7 @@ from pyro.infer import SVI, TraceEnum_ELBO, config_enumerate
 # crispat itself (load_h5ad / pool / fit_loop / assemble / write_csv +
 # per-worker fit_one). Not for upstream.
 import obkit.logger as _obkit_logger
-from obkit import emit as _emit
+from obkit.logger import emit as _emit
 
 
 @config_enumerate

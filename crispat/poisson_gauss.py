@@ -26,7 +26,7 @@ from pyro.distributions.torch_distribution import TorchDistributionMixin
 
 # Throwaway-branch instrumentation — see gauss.py for the same scheme.
 import obkit.logger as _obkit_logger
-from obkit import emit as _emit
+from obkit.logger import emit as _emit
     
     
 class cont_Poisson(dist.TorchDistribution):
