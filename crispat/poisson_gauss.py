@@ -278,9 +278,29 @@ def fit_PGMM(gRNA, adata_crispr, output_dir, seed, n_iter, make_plots=True):
 _WORKER_ADATA = None
 
 
+def _parse_cpu_list(spec):
+    out = set()
+    for chunk in spec.split(","):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if "-" in chunk:
+            lo, hi = chunk.split("-", 1)
+            out.update(range(int(lo), int(hi) + 1))
+        else:
+            out.add(int(chunk))
+    return out
+
+
 def _init_worker(adata, obkit_log_dir=None):
     global _WORKER_ADATA
     _WORKER_ADATA = adata
+    cpus_spec = os.environ.get("CRISPAT_WORKER_CPUS")
+    if cpus_spec:
+        try:
+            os.sched_setaffinity(0, _parse_cpu_list(cpus_spec))
+        except Exception as e:
+            print(f"crispat worker: sched_setaffinity({cpus_spec}) failed: {e}")
     if obkit_log_dir is not None:
         worker_log = os.path.join(
             os.path.realpath(obkit_log_dir),
