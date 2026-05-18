@@ -1,6 +1,7 @@
 import os
 import sys, getopt
 import json
+from concurrent.futures import ProcessPoolExecutor
 import numpy as np
 import pandas as pd
 import scanpy as sc
@@ -204,10 +205,18 @@ def get_threshold(weights, alphas, betas):
     return threshold
 
 
-def ga_2beta(input_file, output_dir, n_iter = 500, batch_list = None, add_UMI_counts = True, UMI_threshold = 0):
+# Thin wrapper for n_jobs > 1: fit_betaMM is unchanged and runs inside each
+# worker process. Processes (not threads) are required because initialize()
+# mutates the module-level globals `global_guide` / `svi` and calls
+# pyro.clear_param_store() — threads would race on these.
+def _fit_one_batch(data, batch, output_dir, seed, n_iter):
+    return fit_betaMM(data, batch, output_dir, seed, n_iter)
+
+
+def ga_2beta(input_file, output_dir, n_iter = 500, batch_list = None, add_UMI_counts = True, UMI_threshold = 0, n_jobs = 1):
     '''
-    Guide assignment in which a mixture model of 2-Beta distributions is fitted to the ratios of 
-    the most abundant gRNAs per cell to determine a batch-specific threshold on the ratios 
+    Guide assignment in which a mixture model of 2-Beta distributions is fitted to the ratios of
+    the most abundant gRNAs per cell to determine a batch-specific threshold on the ratios
 
     Args:
         input_file (str): Path to the stored anndata object with the gRNA counts
@@ -216,6 +225,7 @@ def ga_2beta(input_file, output_dir, n_iter = 500, batch_list = None, add_UMI_co
         batch_list (list, opitional): List of batches for which to fit the mixture model. If none (default), all available batches are used
         add_UMI_counts (bool, optional): if true, UMI counts are added to the output. To improve run time, set it to False
         UMI_threshold (int, optional): Additional UMI threshold for assigned cells which is applied after creating the initial assignment to remove cells with fewer UMI counts than this threshold (default: no additional UMI threshold)
+        n_jobs (int, optional): number of worker processes used to fit batches in parallel. Default 1 (serial). For n_jobs > 1, the per-batch model fits are dispatched to a process pool; results are reassembled in input order so output is identical to the serial run.
 
     Returns:
         None
@@ -248,30 +258,47 @@ def ga_2beta(input_file, output_dir, n_iter = 500, batch_list = None, add_UMI_co
     thresholds = pd.DataFrame()
     estimates = pd.DataFrame()
         
-    # Fit model for each batch
-    print('Fit 2-beta mixture model for each batch:')
+    # Per-batch data prep (cheap; same work as in original loop, pulled out so
+    # we can dispatch the expensive fit_betaMM calls either serially or to a
+    # process pool below).
+    batch_inputs = {}
     for batch in batch_list:
-        print('Batch ', str(batch))
-            
-        # Subset data to selected batch
         batch_data = data[data['batch'] == batch]
-        
         # Restrict values to the (0, 1) interval (model fails for values that are exactly 0 or 1)
         batch_data.loc[batch_data['percent_counts'] > 0.9999, 'percent_counts'] = 0.9999
         batch_data.loc[batch_data['percent_counts'] < 0.0001, 'percent_counts'] = 0.0001
-        
-        # Get maximum proportion per cell
         max_df = batch_data.groupby('cell').agg({'percent_counts': "max"})
-        
-        # Fit 2-Beta Mixture Model
-        map_estimates, threshold = fit_betaMM(torch.tensor(list(max_df['percent_counts'])), 
-                                              str(batch), output_dir, 2024, n_iter)
-        
+        tensor = torch.tensor(list(max_df['percent_counts']))
+        batch_inputs[batch] = (batch_data, max_df, tensor)
+
+    # Fit 2-Beta Mixture Model per batch, either serially (n_jobs=1, the
+    # original code path) or via a process pool. Results are collected into a
+    # dict keyed by batch so the reassembly loop below iterates batch_list in
+    # input order — that makes assignments.csv byte-identical to the serial
+    # run regardless of n_jobs.
+    print('Fit 2-beta mixture model for each batch:')
+    fits = {}
+    if n_jobs == 1:
+        for batch in batch_list:
+            print('Batch ', str(batch))
+            fits[batch] = fit_betaMM(batch_inputs[batch][2], str(batch), output_dir, 2024, n_iter)
+    else:
+        with ProcessPoolExecutor(max_workers=n_jobs) as ex:
+            futures = [ex.submit(_fit_one_batch, batch_inputs[batch][2],
+                                 str(batch), output_dir, 2024, n_iter)
+                       for batch in batch_list]
+            for batch, fut in zip(batch_list, futures):
+                fits[batch] = fut.result()
+
+    for batch in batch_list:
+        batch_data, max_df, _ = batch_inputs[batch]
+        map_estimates, threshold = fits[batch]
+
         # Get perturbed cells per batch
-        max_df = max_df.reset_index() 
+        max_df = max_df.reset_index()
         max_df = max_df.merge(batch_data, on = ['cell', 'percent_counts'])
         perturbed_cells = max_df[max_df['percent_counts'] > threshold]
-        
+
         # Add batch results to the dataframes
         perturbations = pd.concat([perturbations, perturbed_cells], ignore_index = True)
         thresholds = pd.concat([thresholds, pd.DataFrame({'batch': [batch], 'threshold': [threshold]})])
